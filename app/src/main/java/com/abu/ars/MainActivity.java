@@ -2,7 +2,6 @@ package com.abu.ars;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
-import android.app.Activity;
 import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
@@ -96,13 +95,13 @@ public class MainActivity extends AppCompatActivity {
     private Model voskModel;
     private SpeechService speechService;
     private String spokenText = "";
+    private String currentPartial = "";
 
     // Sound
     private MediaPlayer startSound, stopSound;
 
     // Constants & Networking
     private static final String TAG = "SOS_APP";
-    private static final String BACKEND_URL = "https://crisping-senate-flier.ngrok-free.dev/sos";
     private static final String PREFS_NAME = "EmergencyContacts";
     private static final String CONTACTS_KEY = "phone_numbers";
     private static final String APP_PREFS = "AppPrefs";
@@ -112,6 +111,13 @@ public class MainActivity extends AppCompatActivity {
     // Volume Trigger Logic
     private int volumeClickCount = 0;
     private long lastVolumeClickTime = 0;
+
+    // SOS Trigger Logic
+    private long lastSPOSTriggerTime = 0;
+    private boolean isSOSInProgress = false;
+    private static final long SOS_COOLDOWN = 10000; // 10 seconds cooldown between triggers
+
+    // ... existing fields ...
 
     // Bluetooth
     private BluetoothAdapter bluetoothAdapter;
@@ -124,14 +130,9 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         
         // Show over lock screen
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true);
-            setTurnScreenOn(true);
-        } else {
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        }
+        setShowWhenLocked(true);
+        setTurnScreenOn(true);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         setContentView(R.layout.activity_main);
 
@@ -147,6 +148,16 @@ public class MainActivity extends AppCompatActivity {
             if (!bluetoothAdapter.isEnabled()) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
                     // Android 9, 10, 11 — direct enable works
+                    if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                        // TODO: Consider calling
+                        //    ActivityCompat#requestPermissions
+                        // here to request the missing permissions, and then overriding
+                        //   public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                        //                                          int[] grantResults)
+                        // to handle the case where the user grants the permission. See the documentation
+                        // for ActivityCompat#requestPermissions for more details.
+                        return;
+                    }
                     bluetoothAdapter.enable();
                 } else {
                     // Android 12+ — need runtime permission first
@@ -231,6 +242,7 @@ public class MainActivity extends AppCompatActivity {
                 if (voskModel != null) {
                     if (startSound != null) startSound.start();
                     spokenText = ""; 
+                    currentPartial = ""; // Reset both for fresh capture
                     voiceText.setText(R.string.manual_recording);
                     tvStatus.setText(R.string.status_manual_alert);
                 } else {
@@ -238,7 +250,25 @@ public class MainActivity extends AppCompatActivity {
                 }
             } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
                 if (stopSound != null) stopSound.start();
-                triggerSOS(getString(R.string.trigger_manual));
+                
+                // Show "Processing..." in UI to stop flickering
+                voiceText.setText("Processing Voice...");
+
+                // 500ms delay to capture the final buffer from Vosk
+                new android.os.Handler(Looper.getMainLooper()).postDelayed(() -> {
+                    String finalCaptured = !spokenText.isEmpty() ? spokenText : 
+                                             (!currentPartial.isEmpty() ? currentPartial : "Manual Alert");
+
+                    executor.execute(() -> {
+                        String compressed = KeywordProcessor.compressMessage(finalCaptured);
+                        String encryptedForUI = EncryptionHelper.encrypt(compressed);
+                        
+                        runOnUiThread(() -> {
+                            voiceText.setText(getString(R.string.sos_display_format, finalCaptured, encryptedForUI));
+                            triggerSOSWithMessages(finalCaptured, compressed);
+                        });
+                    });
+                }, 700); // Increased delay slightly for better accuracy
             }
             return true;
         });
@@ -248,7 +278,7 @@ public class MainActivity extends AppCompatActivity {
 
         // Check if triggered from VolumeService
         if (getIntent() != null && getIntent().getBooleanExtra("triggerSOS", false)) {
-            triggerSOS("Accessibility Volume Trigger");
+            triggerSOSWithMessages("Accessibility Volume Trigger", "Accessibility Volume Trigger");
         }
 
         // --- FIRST TIME SETUP CHECK ---
@@ -260,7 +290,7 @@ public class MainActivity extends AppCompatActivity {
         super.onNewIntent(intent);
         setIntent(intent); // Update activity intent
         if (intent.getBooleanExtra("triggerSOS", false)) {
-            triggerSOS(getString(R.string.trigger_volume_accessibility));
+            triggerSOSWithMessages(getString(R.string.trigger_volume_accessibility), getString(R.string.trigger_volume_accessibility));
         }
     }
 
@@ -277,7 +307,7 @@ public class MainActivity extends AppCompatActivity {
             lastVolumeClickTime = currentTime;
 
             if (volumeClickCount >= 3) {
-                triggerSOS(getString(R.string.trigger_volume_triple));
+                triggerSOSWithMessages(getString(R.string.trigger_volume_triple), getString(R.string.trigger_volume_triple));
                 volumeClickCount = 0; // Reset
             }
             return true; // Consume event to prevent default volume change while app is open
@@ -374,12 +404,32 @@ public class MainActivity extends AppCompatActivity {
                     bluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
                 }
                 if (bluetoothAdapter != null && !bluetoothAdapter.isEnabled()) {
+                    if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                        // TODO: Consider calling
+                        //    ActivityCompat#requestPermissions
+                        // here to request the missing permissions, and then overriding
+                        //   public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                        //                                          int[] grantResults)
+                        // to handle the case where the user grants the permission. See the documentation
+                        // for ActivityCompat#requestPermissions for more details.
+                        return;
+                    }
                     bluetoothAdapter.enable();
                 }
                 setupBluetoothAutoconnect();
             } else {
                 // Permission denied — use Intent fallback
                 Intent enableBtIntent = new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE);
+                if (ActivityCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                    // TODO: Consider calling
+                    //    ActivityCompat#requestPermissions
+                    // here to request the missing permissions, and then overriding
+                    //   public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                    //                                          int[] grantResults)
+                    // to handle the case where the user grants the permission. See the documentation
+                    // for ActivityCompat#requestPermissions for more details.
+                    return;
+                }
                 startActivityForResult(enableBtIntent, REQUEST_ENABLE_BT);
             }
         }
@@ -399,35 +449,38 @@ public class MainActivity extends AppCompatActivity {
 
     // ================= 📍 SOS CORE LOGIC =================
 
-    private void triggerSOS(String source) {
-        stopSpeechService(); // Stop listening during processing
+    private void triggerSOSWithMessages(String fullMsg, String compressedMsg) {
+        long currentTime = System.currentTimeMillis();
+        if (isSOSInProgress || (currentTime - lastSPOSTriggerTime < SOS_COOLDOWN)) {
+            Log.d(TAG, "SOS Trigger blocked (In progress or Cooldown)");
+            return;
+        }
+        isSOSInProgress = true;
+        lastSPOSTriggerTime = currentTime;
+
+        stopSpeechService(); 
         runOnUiThread(() -> {
             tvStatus.setText(R.string.status_sos_triggered);
-            voiceText.setText(getString(R.string.source_format, source.toUpperCase()));
-            Toast.makeText(this, getString(R.string.status_sos_triggered) + " " + source, Toast.LENGTH_LONG).show();
+            Toast.makeText(this, R.string.status_sos_triggered, Toast.LENGTH_LONG).show();
         });
-        updateDeviceInfo(); // Refresh battery and timestamp
+        updateDeviceInfo();
 
-        // Use the most recent location from the callback if possible
         double lat = lastLat;
         double lon = lastLon;
-        
-        String finalMessage = spokenText.isEmpty() ? getString(R.string.emergency_message_format, source) : spokenText;
 
-        // --- Start SOSService for background processing and SMS fallback ---
-        // The service handles both backend transmission and SMS fallback for consistency
         Intent serviceIntent = new Intent(this, SOSService.class);
         serviceIntent.putExtra("trigger_sos", true);
-        serviceIntent.putExtra("sos_message", finalMessage);
+        serviceIntent.putExtra("full_message", fullMsg);
+        serviceIntent.putExtra("compressed_message", compressedMsg);
         serviceIntent.putExtra("lat", lat);
         serviceIntent.putExtra("lon", lon);
+        
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent);
         } else {
             startService(serviceIntent);
         }
 
-        // Restart background listening after a short delay
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(this::startListening, 3000);
     }
 
@@ -469,26 +522,38 @@ public class MainActivity extends AppCompatActivity {
 
     private void startListening() {
         if (speechService != null) return; // Already listening
+        isSOSInProgress = false; // Reset flag when starting to listen
         try {
+            // Optimization for sensitivity: higher rate and recognizer config
             Recognizer recognizer = new Recognizer(voskModel, 16000.0f);
             speechService = new SpeechService(recognizer, 16000.0f);
             speechService.startListening(new RecognitionListener() {
                 @Override
                 public void onPartialResult(String hypothesis) {
+                    if (isSOSInProgress) return;
                     try {
                         JSONObject json = new JSONObject(hypothesis);
                         String partial = json.optString("partial", "").toLowerCase();
                         
                         if (!partial.isEmpty()) {
-                            runOnUiThread(() -> voiceText.setText(getString(R.string.captured_format, partial.toUpperCase())));
+                            currentPartial = partial; // Update our internal memory
+                            runOnUiThread(() -> {
+                                if (!isSOSInProgress) {
+                                    voiceText.setText(getString(R.string.captured_format, currentPartial.toUpperCase()));
+                                }
+                            });
                         }
 
-                        // Expanded keywords for maximum sensitivity
-                        String[] keywords = {"help", "sos", "emergency", "danger", "police", "save", "attack", "stop", "fire"};
-                        for (String kw : keywords) {
-                            if (partial.contains(kw)) {
-                                runOnUiThread(() -> triggerSOS(getString(R.string.trigger_voice_format, kw)));
-                                break;
+                        // Passive Listening: Only trigger if we aren't already in an SOS
+                        String[] triggerKeywords = {"help", "sos", "emergency", "danger", "police", "save", "attack", "stop", "fire"};
+                        long currentTime = System.currentTimeMillis();
+                        if (currentTime - lastSPOSTriggerTime > SOS_COOLDOWN) {
+                            for (String kw : triggerKeywords) {
+                                if (currentPartial.contains(kw)) {
+                                    final String capturedAtTrigger = currentPartial;
+                                    triggerSOSWithMessages(capturedAtTrigger, kw);
+                                    break;
+                                }
                             }
                         }
                     } catch (Exception e) {
@@ -498,10 +563,18 @@ public class MainActivity extends AppCompatActivity {
 
                 @Override
                 public void onResult(String hypothesis) {
+                    if (isSOSInProgress) return;
                     try {
                         JSONObject json = new JSONObject(hypothesis);
                         spokenText = json.optString("text", "");
-                        runOnUiThread(() -> voiceText.setText(spokenText));
+                        if (!spokenText.isEmpty()) {
+                            currentPartial = spokenText; // Sync partial with final result
+                        }
+                        runOnUiThread(() -> {
+                            if (!isSOSInProgress) {
+                                voiceText.setText(spokenText);
+                            }
+                        });
                     } catch (Exception ignored) {}
                 }
 
@@ -529,12 +602,18 @@ public class MainActivity extends AppCompatActivity {
             try (InputStream in = getAssets().open(assetPath);
                  OutputStream out = new FileOutputStream(outFile)) {
                 byte[] buffer = new byte[1024];
-                int read;
-                while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+                int nRead;
+                while ((nRead = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, nRead);
+                }
             }
             return;
         }
-        if (!outFile.exists()) outFile.mkdirs();
+        if (!outFile.exists()) {
+            if (!outFile.mkdirs()) {
+                Log.e(TAG, "Failed to create directory: " + outFile.getAbsolutePath());
+            }
+        }
         for (String file : files) copyAssets(assetPath + "/" + file, new File(outFile, file));
     }
 

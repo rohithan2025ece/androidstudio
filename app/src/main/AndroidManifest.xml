@@ -27,6 +27,7 @@
 
 
     <application
+        android:usesCleartextTraffic="true"
         android:allowBackup="true"
         android:label="ARS"
         android:icon="@mipmap/apple"

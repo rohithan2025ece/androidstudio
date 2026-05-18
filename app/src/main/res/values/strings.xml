@@ -37,4 +37,5 @@
     <string name="sos_pulse_ring">SOS Pulse Ring</string>
     <string name="back_button_desc">Back</string>
     <string name="emergency_message_format">Emergency (%1$s)</string>
+    <string name="sos_display_format">Original: %1$s\n\nEncrypted: %2$s</string>
 </resources>

@@ -30,6 +30,9 @@ import com.google.android.gms.location.Priority;
 
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -44,7 +47,7 @@ public class SOSService extends Service {
     private static final String CHANNEL_ID = "SOS_SERVICE_CHANNEL";
     private static final String ALERT_CHANNEL_ID = "SOS_ALERT_CHANNEL";
     private static final String TAG = "SOS_SERVICE";
-    private static final String BACKEND_URL = "https://crisping-senate-flier.ngrok-free.dev/sos";
+    private static final String BACKEND_URL = "https://defile-blip-snowbird.ngrok-free.dev/sos";
     private static final String PRIMARY_CONTACT = "9940541394";
     private static final String PREFS_NAME = "EmergencyContacts";
     private static final String CONTACTS_KEY = "phone_numbers";
@@ -64,77 +67,74 @@ public class SOSService extends Service {
         startForeground(1, notification);
 
         if (intent != null && intent.getBooleanExtra("trigger_sos", false)) {
-            String msg = intent.getStringExtra("sos_message");
+            String fullMsg = intent.getStringExtra("full_message");
+            String compressedMsg = intent.getStringExtra("compressed_message");
             double lat = intent.getDoubleExtra("lat", 0.0);
             double lon = intent.getDoubleExtra("lon", 0.0);
             
             if (lat != 0.0 && lon != 0.0) {
-                sendData(msg != null ? msg : "Manual Trigger", lat, lon);
-            } else {
-                triggerSOS(this, msg != null ? msg : "No voice message");
+                sendData(fullMsg != null ? fullMsg : "Manual Trigger", 
+                         compressedMsg != null ? compressedMsg : "Manual Trigger", 
+                         lat, lon);
             }
         }
 
         return START_STICKY;
     }
 
-    private Notification createNotification() {
-        Intent notificationIntent = new Intent(this, MainActivity.class);
-        PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent,
-                PendingIntent.FLAG_IMMUTABLE);
-
-        return new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("ARS Protection Active")
-                .setContentText("Monitoring for emergency triggers...")
-                .setSmallIcon(R.mipmap.apple)
-                .setContentIntent(pendingIntent)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .setOngoing(true)
-                .build();
-    }
-
-    public void triggerSOS(Context context, String message) {
-        if (ActivityCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            Log.e(TAG, "Location permission missing for SOS");
-            return;
-        }
-
-        fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-                .addOnSuccessListener(location -> {
-                    double lat = (location != null) ? location.getLatitude() : 0.0;
-                    double lon = (location != null) ? location.getLongitude() : 0.0;
-                    sendData(message, lat, lon);
-                });
-    }
-
-    private void sendData(String message, double lat, double lon) {
-        showTriggerNotification(message);
+    private void sendData(String fullMessage, String compressedMessage, double lat, double lon) {
+        showTriggerNotification(fullMessage);
         
+        Log.d("SOS_VALIDATION", "--- SOS PIPELINE TRIGGERED ---");
+        Log.d("SOS_VALIDATION", "1. Original Message: " + fullMessage);
+        Log.d("SOS_VALIDATION", "2. Compressed (AI): " + compressedMessage);
+
         if (!isNetworkAvailable()) {
             Log.d(TAG, "No internet. Triggering SMS fallback.");
-            sendSMSFallback(message, lat, lon);
+           // sendSMSFallback(fullMessage, lat, lon);
             return;
         }
 
         executor.execute(() -> {
-            boolean success = false;
+            boolean success;
             try {
-                // Battery
+                // ... existing battery/timestamp logic ...
                 BatteryManager bm = (BatteryManager) getSystemService(BATTERY_SERVICE);
                 int battery = (bm != null) ? bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) : 0;
 
-                // ISO Timestamp
                 SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
                 sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
                 String timestamp = sdf.format(new Date());
 
-                // JSON Construction
-                JSONObject json = new JSONObject();
-                json.put("latitude", lat);
-                json.put("longitude", lon);
-                json.put("message", message.replaceAll("[^\\p{ASCII}]", ""));
-                json.put("battery", battery);
-                json.put("timestamp", timestamp);
+                // NEW: ENCRYPT ALL SENSITIVE FIELDS BEFORE TRANSMISSION
+                String encLat = EncryptionHelper.encrypt(String.valueOf(lat));
+                String encLon = EncryptionHelper.encrypt(String.valueOf(lon));
+                String encMsg = EncryptionHelper.encrypt(compressedMessage.replaceAll("[^\\p{ASCII}]", ""));
+                String encBattery = EncryptionHelper.encrypt(String.valueOf(battery));
+                String encTimestamp = EncryptionHelper.encrypt(timestamp);
+
+                Log.d("SOS_VALIDATION", "3. Encryption Complete.");
+                Log.d("SOS_VALIDATION", "Encrypted Msg Size: " + (encMsg != null ? encMsg.length() : 0));
+
+                // Construct Required Payload Format
+                JSONObject payload = new JSONObject();
+                payload.put("id", "SOS-" + System.currentTimeMillis());
+
+                JSONObject encryptedData = new JSONObject();
+                encryptedData.put("latitude", encLat);
+                encryptedData.put("longitude", encLon);
+                encryptedData.put("message", encMsg);
+                encryptedData.put("battery", encBattery);
+                encryptedData.put("timestamp", encTimestamp);
+                payload.put("encryptedData", encryptedData);
+
+                JSONObject metadata = new JSONObject();
+                metadata.put("compression", "ollama-keyword-compression");
+                metadata.put("encryption", "AES-256");
+                metadata.put("version", "1.0");
+                payload.put("metadata", metadata);
+
+                Log.d(TAG, "FULL JSON PAYLOAD: " + payload.toString());
 
                 URL url = new URL(BACKEND_URL);
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -144,21 +144,48 @@ public class SOSService extends Service {
                 conn.setDoOutput(true);
 
                 try (OutputStream os = conn.getOutputStream()) {
-                    os.write(json.toString().getBytes());
+                    os.write(payload.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 }
 
                 int code = conn.getResponseCode();
-                Log.d(TAG, "SOS Sent. Server response: " + code);
-                if (code == 200) success = true;
+                Log.d("SOS_DEBUG", "Response Code: " + code);
+
+                InputStream errorStream;
+
+                if (code >= 400) {
+                    errorStream = conn.getErrorStream();
+                } else {
+                    errorStream = conn.getInputStream();
+                }
+
+                if (errorStream != null) {
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(errorStream, java.nio.charset.StandardCharsets.UTF_8)
+                    );
+
+                    StringBuilder responseBodyBuilder = new StringBuilder();
+                    String line;
+
+                    while ((line = reader.readLine()) != null) {
+                        responseBodyBuilder.append(line);
+                    }
+
+                    Log.d("SOS_DEBUG", "Server Response Body: " + responseBodyBuilder.toString());
+                    reader.close();
+                }
+
+                success = (code == HttpURLConnection.HTTP_OK);
 
             } catch (Exception e) {
                 Log.e(TAG, "Failed to send SOS to server", e);
+                success = false;
             }
 
             if (!success) {
                 Log.d(TAG, "Server delivery failed. Sending SMS fallback.");
-                sendSMSFallback(message, lat, lon);
+                //sendSMSFallback(fullMessage, lat, lon);
             }
+            Log.d("SOS_VALIDATION", "--- SOS PIPELINE COMPLETE ---");
         });
     }
 
@@ -256,25 +283,38 @@ public class SOSService extends Service {
     }
 
     private void createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager == null) return;
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        if (manager == null) return;
 
-            // Background Service Channel
-            NotificationChannel serviceChannel = new NotificationChannel(
-                    CHANNEL_ID, "ARS SOS Service Channel",
-                    NotificationManager.IMPORTANCE_LOW);
-            manager.createNotificationChannel(serviceChannel);
+        // Background Service Channel
+        NotificationChannel serviceChannel = new NotificationChannel(
+                CHANNEL_ID, "ARS SOS Service Channel",
+                NotificationManager.IMPORTANCE_LOW);
+        manager.createNotificationChannel(serviceChannel);
 
-            // SOS Trigger Alert Channel (High Importance for Heads-up)
-            NotificationChannel alertChannel = new NotificationChannel(
-                    ALERT_CHANNEL_ID, "SOS Trigger Alerts",
-                    NotificationManager.IMPORTANCE_HIGH);
-            alertChannel.setDescription("High-priority alerts when SOS is triggered");
-            alertChannel.enableVibration(true);
-            alertChannel.setVibrationPattern(new long[]{1000, 500, 1000, 500});
-            manager.createNotificationChannel(alertChannel);
-        }
+        // SOS Trigger Alert Channel (High Importance for Heads-up)
+        NotificationChannel alertChannel = new NotificationChannel(
+                ALERT_CHANNEL_ID, "SOS Trigger Alerts",
+                NotificationManager.IMPORTANCE_HIGH);
+        alertChannel.setDescription("High-priority alerts when SOS is triggered");
+        alertChannel.enableVibration(true);
+        alertChannel.setVibrationPattern(new long[]{1000, 500, 1000, 500});
+        manager.createNotificationChannel(alertChannel);
+    }
+
+    private Notification createNotification() {
+        Intent notificationIntent = new Intent(this, MainActivity.class);
+        PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, notificationIntent,
+                PendingIntent.FLAG_IMMUTABLE);
+
+        return new NotificationCompat.Builder(this, CHANNEL_ID)
+                .setContentTitle("ARS Protection Active")
+                .setContentText("Monitoring for emergency triggers...")
+                .setSmallIcon(R.mipmap.apple)
+                .setContentIntent(pendingIntent)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setOngoing(true)
+                .build();
     }
 
     @Nullable

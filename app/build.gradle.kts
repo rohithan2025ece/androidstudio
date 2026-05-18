@@ -45,4 +45,5 @@ dependencies {
     androidTestImplementation(libs.ext.junit)
     androidTestImplementation(libs.espresso.core)
     implementation("com.alphacephei:vosk-android:0.3.47")
+    implementation("com.madgag.spongycastle:core:1.58.0.0")
 }
